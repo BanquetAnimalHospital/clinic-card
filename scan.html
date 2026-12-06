@@ -22,9 +22,21 @@
   #result.ok { color:var(--ok); }
   #result.ng { color:var(--ng); font-size:1.7rem; }
   #result small { display:block; font-size:1.2rem; font-weight:400; color:var(--ink); margin-top:6px; }
+  .keyform { max-width:420px; margin:12vh auto; }
+  .keyform input { width:100%; font-size:1.3rem; padding:12px; border:0; border-radius:10px; }
+  .keyform button { margin-top:16px; width:100%; font-size:1.1rem; padding:12px; border:0; border-radius:10px; background:#fff; color:#00264D; font-weight:600; }
+  [hidden] { display:none; }
 </style>
 </head>
 <body>
+<section id="keyform" class="keyform" hidden>
+  <h1>初期設定</h1>
+  <p>スタッフキーを入力してください</p>
+  <input id="keyinput" type="password" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false">
+  <button id="keysave">保存</button>
+</section>
+
+<div id="main">
 <p class="lead">ご来院ありがとうございます。<br>画面のQRコードを読み取り診察券を表示し読み込ませるか、<br>受付スタッフにお声がけください。</p>
 
 <div class="row">
@@ -39,6 +51,7 @@
 </div>
 
 <div id="result" aria-live="polite"></div>
+</div>
 
 <script>
   // ★ ここをGASのウェブアプリURLに書き換える
@@ -48,9 +61,15 @@
   var CARD_URL = new URL('card.html', location.href).href;
   new QRCode(document.getElementById('cardqr'), { text: CARD_URL, width: 220, height: 220, correctLevel: QRCode.CorrectLevel.M });
 
-  // スタッフキーは初回のみ「scan.html#key=○○○」で開くと端末に保存される
-  var m = location.hash.match(/key=([^&]+)/);
-  if (m) { localStorage.setItem('staffKey', decodeURIComponent(m[1])); history.replaceState(null, '', location.pathname); }
+  // スタッフキーは端末に保存される(画面の入力欄から設定。「scan.html#key=○○○」でも設定できる)
+  // 「scan.html#reset」で開くと保存済みのキーを消して入力欄を出す
+  if (location.hash === '#reset') { localStorage.removeItem('staffKey'); history.replaceState(null, '', location.pathname); }
+  var m = location.hash.match(/key=(.+)$/);
+  if (m) {
+    var k; try { k = decodeURIComponent(m[1]); } catch (e) { k = m[1]; }
+    localStorage.setItem('staffKey', k);
+    history.replaceState(null, '', location.pathname);
+  }
   var STAFF_KEY = localStorage.getItem('staffKey') || '';
 
   var busy = false;
@@ -73,9 +92,21 @@
     setTimeout(function () { busy = false; show('', ''); }, 5000);
   }
 
-  var scanner = new Html5Qrcode('reader');
-  scanner.start({ facingMode: 'user' }, { fps: 10, qrbox: 240 }, onScan)
-    .catch(function () { fail('カメラを開けません'); });
+  if (!STAFF_KEY) {
+    document.getElementById('main').hidden = true;
+    document.getElementById('keyform').hidden = false;
+    document.getElementById('keysave').addEventListener('click', function () {
+      var v = document.getElementById('keyinput').value.trim();
+      if (!v) return;
+      localStorage.setItem('staffKey', v);
+      location.reload();
+    });
+  } else {
+    var scanner = new Html5Qrcode('reader');
+    scanner.start({ facingMode: 'user' }, { fps: 10, qrbox: 240 }, onScan)
+      .catch(function () { fail('カメラを開けません'); });
+  }
 </script>
 </body>
 </html>
+
