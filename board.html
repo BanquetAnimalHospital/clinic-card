@@ -368,12 +368,20 @@ function apiCall_(fn, args, onOk, onErr) {
     .then(function (r) { onOk(r); })
     .catch(function () { onErr(); });
 }
-var BOARD_BUILD = '2026-12-09 16:35'; // ファイルを修正したらこの日時を更新する。設定タブに画面／サーバーのビルド日時を表示する。
+var BOARD_BUILD = '2026-12-09 17:27'; // ファイルを修正したらこの日時を更新する。設定タブに画面／サーバーのビルド日時を表示する。
 var KEY = '';
 var config = null;
 var board = null;
 var pendingBoard = null; // 初回表示の並行取得で、config より先に返ったボードデータの保留先
 var configRequested = false; // getConfig を取りに行ったかどうか（未ログイン時の委譲判定用）
+// 日付ごとのボードデータのメモリ内キャッシュ（キー：日付|キャンセル表示フラグ）。
+// 一度表示した日はキャッシュを即描画し、裏で最新を取り直す（stale-while-revalidate）。
+var boardCache = {};   // key -> { data: getBoard応答, includeCancelled: bool }
+var memoCache = {};    // date -> 日別メモ文字列
+var boardInFlight = {}; // 取得中のキャッシュキー（重複取得の抑止）
+var boardWaiters = {};  // 取得中キー -> 完了時に呼ぶコールバック列
+var boardDataGen = 0;   // ローカル変更の世代。取得開始後に変更が入ったら、その応答は古いので捨てる
+var prefetchTimer = null;
 var curDate = '';
 var visibleVets = {};
 var visibleVetsDate = ''; // visibleVets が対象とする日付。日付が変わったらデフォルト表示に戻す
@@ -407,18 +415,20 @@ function setMsg(t, cls) {
   if (!t) { m.className = ''; m.textContent = ''; return; }
   m.textContent = t; m.className = 'show ' + (cls || 'ok');
 }
-function run(fn, args, ok, failFn) {
-  setMsg('読み込み中…', 'loading');
+function run(fn, args, ok, failFn, quiet) {
+  // quiet=true は裏側の取得（キャッシュの先読み・再検証）用：
+  // 「読み込み中…」を出さず、成功時のメッセージ消去も、失敗時のエラー表示もしない。
+  if (!quiet) setMsg('読み込み中…', 'loading');
   apiCall_(fn, args, function (r) {
     if (r && r.ok === false) {
-      if (failFn) failFn(r); else setMsg(r.error || 'エラーが発生しました', 'err');
+      if (failFn) failFn(r); else if (!quiet) setMsg(r.error || 'エラーが発生しました', 'err');
       return;
     }
-    setMsg('');
+    if (!quiet) setMsg('');
     ok(r);
   }, function () {
     if (failFn) failFn({ ok: false, error: '通信エラーが発生しました' });
-    else setMsg('通信エラーが発生しました。もう一度お試しください。', 'err');
+    else if (!quiet) setMsg('通信エラーが発生しました。もう一度お試しください。', 'err');
   });
 }
 function getKey() {
@@ -453,7 +463,7 @@ function login() {
     $('loginBtn').disabled = false;
     config = r;
     fillVetSelects();
-    if (pendingBoard) { board = pendingBoard; pendingBoard = null; renderBoard(); }
+    if (pendingBoard) { board = pendingBoard; pendingBoard = null; renderBoard(); schedulePrefetch(); }
   }, function (r) {
     $('loginBtn').disabled = false;
     setMsg(r.error || '認証エラー', 'err');
@@ -524,8 +534,8 @@ function renderCalPop() {
   var pop = $('calPop');
   var y = calCursor.getFullYear(), mo = calCursor.getMonth();
   var first = new Date(y, mo, 1), last = new Date(y, mo + 1, 0);
-  var html = '<div class="cal-head"><button onclick="calMove(-1)">‹ 前月</button><b>' +
-    y + '年' + (mo + 1) + '月</b><button onclick="calMove(1)">翌月 ›</button></div>' +
+  var html = '<div class="cal-head"><button onclick="calMove(-1,event)">‹ 前月</button><b>' +
+    y + '年' + (mo + 1) + '月</b><button onclick="calMove(1,event)">翌月 ›</button></div>' +
     '<table><tr>' + WD.map(function (w) { return '<th>' + w + '</th>'; }).join('') + '</tr><tr>';
   for (var i = 0; i < first.getDay(); i++) html += '<td></td>';
   for (var d = 1; d <= last.getDate(); d++) {
@@ -537,7 +547,11 @@ function renderCalPop() {
   html += '</tr></table>';
   pop.innerHTML = html;
 }
-function calMove(d) {
+function calMove(d, ev) {
+  // 前月／翌月は伝播を止める。renderCalPop が innerHTML を差し替えるため、
+  // クリックされたボタンは document の「外側クリックで閉じる」判定の時点で
+  // 既に切り離されており、contains が false になってカレンダーが閉じてしまう。
+  if (ev && ev.stopPropagation) ev.stopPropagation();
   calCursor.setMonth(calCursor.getMonth() + d);
   renderCalPop();
 }
@@ -547,21 +561,94 @@ function pickDate(ds) {
   loadBoard();
 }
 
+function boardCacheKey(date) {
+  return date + '|' + ($('showCancelled').checked ? '1' : '0');
+}
+// キャッシュ破棄：date を渡すとその日だけ、渡さなければ全日分。
+// シフト変更のように全日に影響する操作では全破棄、日別メモ保存ではその日だけ破棄する。
+function invalidateBoardCache(date) {
+  boardDataGen++;
+  if (!date) { boardCache = {}; return; }
+  Object.keys(boardCache).forEach(function (k) {
+    if (k.indexOf(date + '|') === 0) delete boardCache[k];
+  });
+}
+// 取得したボードデータを画面へ出す共通経路（キャッシュ即描画でも取得完了でも同じ）。
+function showBoardData(r) {
+  var b = $('buildInfo');
+  if (b) b.textContent = '画面：' + BOARD_BUILD + ' ／ サーバー：' + (r.server_build || '—');
+  if (config) { board = r; renderBoard(); schedulePrefetch(); }
+  else {
+    pendingBoard = r; // 初回表示の並行取得中：config が届いたら login 側で描画する
+    if (!configRequested) login(); // 未ログインで再読み込み等が押された場合は従来どおり login へ
+  }
+}
+// 指定日のボードを取得してキャッシュに入れる。表示中の日なら描画もする。
+// quiet=true のときは裏側の取得（先読み・再検証）としてメッセージ表示をしない。
+function fetchBoard(date, quiet, onOk) {
+  var flag = $('showCancelled').checked;
+  var key = date + '|' + (flag ? '1' : '0');
+  if (boardInFlight[key]) {
+    if (onOk) (boardWaiters[key] = boardWaiters[key] || []).push(onOk);
+    return;
+  }
+  boardInFlight[key] = true;
+  var gen = boardDataGen;
+  run('getBoard', { key: KEY, date: date, includeCancelled: flag }, function (r) {
+    delete boardInFlight[key];
+    var ws = boardWaiters[key] || []; delete boardWaiters[key];
+    if (gen !== boardDataGen) {
+      // 取得中にローカル変更（予約の登録・変更など）が入った。古い応答で
+      // 巻き戻さないよう、この応答は捨てて表示中の日だけ取り直す。
+      if (date === curDate) fetchBoard(date, true, null);
+      return;
+    }
+    boardCache[key] = { data: r, includeCancelled: flag };
+    ws.forEach(function (w) { if (w) w(r); });
+    if (onOk) onOk(r);
+    if (date === curDate && flag === $('showCancelled').checked) showBoardData(r);
+  }, function (r) {
+    delete boardInFlight[key];
+    delete boardWaiters[key];
+    if (!quiet) setMsg((r && r.error) || 'エラーが発生しました', 'err'); // 前景の取得失敗は従来どおり表示する
+  }, quiet);
+}
 function loadBoard() {
   if (!getKey()) { setMsg('スタッフキーを入れてください', 'err'); return; }
-  run('getBoard', { key: KEY, date: curDate, includeCancelled: $('showCancelled').checked }, function (r) {
-    var b = $('buildInfo');
-    if (b) b.textContent = '画面：' + BOARD_BUILD + ' ／ サーバー：' + (r.server_build || '—');
-    if (config) { board = r; renderBoard(); }
-    else {
-      pendingBoard = r; // 初回表示の並行取得中：config が届いたら login 側で描画する
-      if (!configRequested) login(); // 未ログインで再読み込み等が押された場合は従来どおり login へ
-    }
-  });
+  var ent = boardCache[boardCacheKey(curDate)];
+  if (ent && ent.data) {
+    showBoardData(ent.data); // キャッシュを即座に描画する
+    fetchBoard(curDate, true, null); // 裏で最新を取り直し、届いたら描き直す
+  } else {
+    fetchBoard(curDate, false, null);
+  }
   loadDayMemo(); // 日別メモはボード取得と並行して取る（直列に待たない）
 }
 function loadDayMemo() {
-  run('getDayMemo', { key: KEY, date: curDate }, function (r) { renderMemo(r.memo || ''); });
+  var date = curDate;
+  var has = Object.prototype.hasOwnProperty.call(memoCache, date);
+  if (has) renderMemo(memoCache[date]); // キャッシュがあれば先に出す
+  var gen = boardDataGen;
+  run('getDayMemo', { key: KEY, date: date }, function (r) {
+    if (gen !== boardDataGen) return; // その間に保存されたメモより古い応答は捨てる
+    memoCache[date] = r.memo || '';
+    if (date === curDate) renderMemo(r.memo || '');
+  }, null, has); // キャッシュ表示済みなら裏で静かに更新する
+}
+// 表示中の日の前後1日を裏で先読みしておく（日付の前後移動を即時表示にするため）。
+function schedulePrefetch() {
+  if (prefetchTimer) clearTimeout(prefetchTimer);
+  prefetchTimer = setTimeout(prefetchNeighbors, 400);
+}
+function prefetchNeighbors() {
+  if (!KEY || !config) return;
+  [-1, 1].forEach(function (d) {
+    var dt = parseD(curDate); dt.setDate(dt.getDate() + d);
+    var ds = fmtD(dt);
+    var key = boardCacheKey(ds);
+    if (boardCache[key] || boardInFlight[key]) return;
+    fetchBoard(ds, true, null); // 失敗しても何もしない
+  });
 }
 function renderMemo(memo) {
   var w = $('dayMemo');
@@ -583,6 +670,8 @@ function editMemo(memo) {
   save.textContent = '保存';
   save.onclick = function () {
     run('setDayMemo', { key: KEY, date: curDate, memo: ta.value }, function (r) {
+      memoCache[curDate] = r.memo || '';
+      invalidateBoardCache(curDate); // サーバー側が変わったのでその日のキャッシュは破棄する
       renderMemo(r.memo || '');
       setMsg('日別メモを保存しました', 'ok');
     });
@@ -800,16 +889,40 @@ function drawNowLine() {
 // 登録・変更・キャンセル・状態変更のあとは、サーバーが返した予約データで
 // 手元の board を差し替えて再描画する。getBoard を取り直さないので速いし、
 // 「登録したのにボードに出ない」が起きない。
+// あわせて日付キャッシュ側にも同じ反映をしておく（別日へ行って戻ったときに
+// 古いキャッシュで巻き戻らないように）。日付を移す編集では、元の日の
+// ボード／キャッシュからも旧データを消す。
+function purgeResFromData(data, id) {
+  data.reservations = (data.reservations || []).filter(function (x) { return x.reservation_id !== id; });
+  data.blocks = (data.blocks || []).filter(function (x) { return x.reservation_id !== id; });
+}
+function applyResToData(data, f, includeCancelled) {
+  purgeResFromData(data, f.reservation_id);
+  if (f.status === 'キャンセル' && !includeCancelled) return; // 非表示設定なら入れない
+  if (f.kind === 'ブロック') (data.blocks = data.blocks || []).push(f);
+  else (data.reservations = data.reservations || []).push(f);
+}
 function applyReservation(f) {
-  if (!board || !f || !f.reservation_id || f.date !== curDate) return false;
-  board.reservations = (board.reservations || []).filter(function (x) { return x.reservation_id !== f.reservation_id; });
-  board.blocks = (board.blocks || []).filter(function (x) { return x.reservation_id !== f.reservation_id; });
-  var hideCancelled = f.status === 'キャンセル' && !$('showCancelled').checked;
-  if (!hideCancelled) {
-    if (f.kind === 'ブロック') board.blocks.push(f); else board.reservations.push(f);
+  if (!board || !f || !f.reservation_id) return false;
+  boardDataGen++; // 取得中の古い応答が後から届いても巻き戻らないようにする
+  // 表示中のボードに載っているかは、消去より前に判定する
+  // （board とキャッシュが同じオブジェクトを指す場合、先に消すと判定できない）。
+  var onBoard = (board.reservations || []).concat(board.blocks || [])
+    .some(function (x) { return x.reservation_id === f.reservation_id; });
+  // 全キャッシュから旧データを消し、対象日のキャッシュへ新しい状態を入れる
+  Object.keys(boardCache).forEach(function (k) {
+    var ent = boardCache[k];
+    if (!ent || !ent.data) return;
+    purgeResFromData(ent.data, f.reservation_id);
+    if (ent.data.date === f.date) applyResToData(ent.data, f, ent.includeCancelled);
+  });
+  if (f.date === curDate) {
+    applyResToData(board, f, $('showCancelled').checked);
+    renderBoard();
+    return true;
   }
-  renderBoard();
-  return true;
+  if (onBoard) { purgeResFromData(board, f.reservation_id); renderBoard(); }
+  return true; // 表示中の日に関係しない変更は、キャッシュ反映だけで足りる
 }
 
 /* ---------- モーダル ---------- */
@@ -1312,6 +1425,7 @@ function saveTemplate(remove) {
   };
   run('saveShiftTemplate', body, function () {
     setMsg(remove ? '週次シフトを削除しました' : '週次シフトを保存しました（' + vetIds.length + '名）', 'ok');
+    invalidateBoardCache(); // シフトは全日に効くのでキャッシュを全て破棄して取り直す
     loadShiftConfig(); loadBoard();
   });
 }
@@ -1325,6 +1439,7 @@ function saveOverride(remove) {
   if (!body.date) { setMsg('日付を選んでください', 'err'); return; }
   run('saveShiftOverride', body, function () {
     setMsg(remove ? '日別上書きを削除しました' : '日別上書きを保存しました', 'ok');
+    invalidateBoardCache(); // シフトは全日に効くのでキャッシュを全て破棄して取り直す
     loadShiftConfig(); loadBoard();
   });
 }
