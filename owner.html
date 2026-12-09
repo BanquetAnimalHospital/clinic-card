@@ -250,6 +250,13 @@ function storeGet(k) { try { return localStorage.getItem(k); } catch (e) { retur
 function storeSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
 function storeRemove(k) { try { localStorage.removeItem(k); } catch (e) {} }
 var token = storeGet(TOKEN_KEY) || '';
+// 電子診察券（card.html）で本人確認済みの端末では、そのトークン（cardToken）を
+// 引き継いで予約側の本人確認を省略する。ただしログアウトした端末では引き継がない
+// （別の診察券番号で入り直すためのログアウト機能を妨げないため）。
+if (!token && !storeGet('owner_noadopt_v2')) {
+  var cardTok = storeGet('cardToken');
+  if (cardTok) { token = cardTok; storeSet(TOKEN_KEY, token); }
+}
 var owner = null, pets = [], vets = [], menus = [];
 // 獣医師の表示順はサーバーから返る順（vets シートの行順）そのまま。クライアント側では並べ替えない。
 var sel = { petId: '', prov: null, visit: '', nom: null, vetId: '', menu: '', date: '', time: '' };
@@ -294,7 +301,7 @@ function doAuth() {
   btn.disabled = true;
   run('issue', { number: n, last4: l }, function (r) {
     btn.disabled = false;
-    token = r.token; storeSet(TOKEN_KEY, token);
+    token = r.token; storeSet(TOKEN_KEY, token); storeRemove('owner_noadopt_v2');
     loadOwner();
   }, function (e) {
     btn.disabled = false;
@@ -324,7 +331,7 @@ function loadOwner() {
 // 入り直したいとき（複数枚の診察券を使い分けるとき）に使う。
 function doLogout() {
   if (!confirm('ログアウトしますか？\n別の診察券番号で予約したいときに使ってください。')) return;
-  token = ''; storeRemove(TOKEN_KEY);
+  token = ''; storeRemove(TOKEN_KEY); storeSet('owner_noadopt_v2', '1');
   owner = null; pets = []; vets = []; menus = [];
   sel = { petId: '', prov: null, visit: '', nom: null, vetId: '', menu: '', date: '', time: '' };
   ['cardNo', 'last4', 'symptom', 'p_name', 'p_breed', 'p_birth'].forEach(function (id) {
@@ -662,7 +669,7 @@ function submitGuestBooking() {
 if (token) { loadOwner(); }
 initCal();
 </script>
-<!-- ビルド 2026-12-09 16:18：修正したらこの日時と下の表示を更新する -->
-<p style="text-align:center;font-size:11px;color:#888;margin:4px 0 0">ビルド 2026-12-09 16:18</p>
+<!-- ビルド 2026-12-09 16:35：修正したらこの日時と下の表示を更新する -->
+<p style="text-align:center;font-size:11px;color:#888;margin:4px 0 0">ビルド 2026-12-09 16:35</p>
 </body>
 </html>
