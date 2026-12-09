@@ -368,7 +368,7 @@ function apiCall_(fn, args, onOk, onErr) {
     .then(function (r) { onOk(r); })
     .catch(function () { onErr(); });
 }
-var BOARD_BUILD = '2026-12-09 17:43'; // ファイルを修正したらこの日時を更新する。設定タブに画面／サーバーのビルド日時を表示する。
+var BOARD_BUILD = '2026-12-09 18:05'; // ファイルを修正したらこの日時を更新する。設定タブに画面／サーバーのビルド日時を表示する。
 var KEY = '';
 var config = null;
 var board = null;
@@ -389,6 +389,8 @@ var boardTouchedAt = {};   // date -> その日が最後にローカル変更さ
 var boardTouchedAllAt = 0; // 全日に効く変更（シフト保存など）の通し番号
 var rangePrefetchStarted = false; // まとめ先読みは初回表示後に1回だけ走らせる
 var rangePrefetchTimer = null;
+var autoRefreshStarted = false; // 自動更新（15秒ごと）ループを開始したかどうか
+var autoRefreshTimer = null;
 var BOARD_CACHE_MAX = 50;  // キャッシュ保持の上限（エントリ数）。今日から遠い日から破棄する
 var curDate = '';
 var visibleVets = {};
@@ -479,6 +481,7 @@ function login() {
   loadBoard();
   loadSettings();
   loadMenus();
+  startAutoRefresh();
 }
 function vetName(id) {
   if (id === 'OTHER') return 'その他';
@@ -639,7 +642,22 @@ function fetchBoard(date, quiet, onOk) {
     pruneBoardCache();
     ws.forEach(function (w) { if (w) w(r); });
     if (onOk) onOk(r);
-    if (date === curDate && flag === $('showCancelled').checked) showBoardData(r);
+    if (date === curDate && flag === $('showCancelled').checked) {
+      // 既に同じ日を表示しているとき（裏の再検証・自動更新）は、内容が
+      // 変わったときだけ描き直す。描き直しの際はスクロール位置を保持し、
+      // 現在時刻への自動スクロールで画面が勝手に飛ばないようにする。
+      var wasShowing = !!(board && board.date === date);
+      if (wasShowing && JSON.stringify(board) === JSON.stringify(r)) {
+        board = r; // 表示はそのまま。手元の参照だけ新しい応答に差し替える
+      } else if (wasShowing) {
+        var sc = $('boardScroll');
+        var st = sc ? sc.scrollTop : 0, sl = sc ? sc.scrollLeft : 0;
+        showBoardData(r);
+        if (sc) { sc.scrollTop = st; sc.scrollLeft = sl; }
+      } else {
+        showBoardData(r);
+      }
+    }
   }, function (r) {
     delete boardInFlight[key];
     delete boardWaiters[key];
@@ -690,7 +708,9 @@ function prefetchNeighbors() {
 function scheduleRangePrefetch() {
   if (rangePrefetchStarted) return;
   rangePrefetchStarted = true;
-  rangePrefetchTimer = setTimeout(prefetchBoardRange, 2000);
+  // 開始タイミングは2〜12秒のランダム。朝に8〜10台が一斉に開いても
+  // まとめ取得の負荷が分散するようにしている。
+  rangePrefetchTimer = setTimeout(prefetchBoardRange, 2000 + Math.random() * 10000);
 }
 function prefetchBoardRange() {
   if (!KEY || !config) return;
@@ -709,6 +729,42 @@ function prefetchBoardRange() {
     pruneBoardCache();
   }, null, true); // quiet：読み込み表示もエラー表示もしない
 }
+/* ---------- 自動更新（15秒ごと） ---------- */
+// 表示中の日を15秒（±3秒のランダムなずれ付き）ごとに裏で取り直し、他の端末で
+// 入った予約や飛び込み（walkins）を再読み込みなしで反映する。取得自体は既存の
+// fetchBoard（quiet・世代管理つき）を使い、内容が変わったときだけ描き直される
+// （スクロール位置も保持される）。ずらすのは、複数端末の取得タイミングが
+// そろって GAS に集中しないようにするため。
+// 入力・閲覧の邪魔をしないよう、次の場合はその回をスキップして次回に回す：
+// 前回の取得が終わっていない／タブが非表示／ボード以外のタブ表示中／
+// モーダル表示中／カレンダー表示中／日別メモ編集中。未ログイン時は動かさない。
+function startAutoRefresh() {
+  if (autoRefreshStarted) return;
+  autoRefreshStarted = true;
+  scheduleAutoRefresh();
+}
+function scheduleAutoRefresh() {
+  if (autoRefreshTimer) clearTimeout(autoRefreshTimer);
+  autoRefreshTimer = setTimeout(autoRefreshTick, 15000 + (Math.random() * 6000 - 3000));
+}
+function autoRefreshTick() {
+  maybeAutoRefresh();
+  scheduleAutoRefresh();
+}
+function maybeAutoRefresh() {
+  if (!KEY || !config) return; // 未ログイン時は何もしない
+  if (document.hidden) return;
+  if ($('tab-board').classList.contains('hidden')) return;
+  if ($('modalWrap').classList.contains('show')) return;
+  if (!$('calPop').classList.contains('hidden')) return;
+  if ($('dayMemo').querySelector('textarea')) return; // 日別メモ編集中
+  if (boardInFlight[boardCacheKey(curDate)]) return; // 前回の取得が終わっていない
+  fetchBoard(curDate, true, null);
+}
+document.addEventListener('visibilitychange', function () {
+  if (!document.hidden) maybeAutoRefresh(); // タブが再び表示されたら即時に取り直す
+});
+window.addEventListener('focus', function () { maybeAutoRefresh(); }); // フォーカスが戻ったら即時に取り直す
 function renderMemo(memo) {
   var w = $('dayMemo');
   w.innerHTML = '<span class="ttl">日別メモ</span><span class="txt">' +
