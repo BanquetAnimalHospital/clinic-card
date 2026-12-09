@@ -164,6 +164,11 @@
   table.menus select { padding: 6px 7px; }
   .shiftlist { font-size: 12.5px; line-height: 1.8; }
   .shiftlist .grp { font-weight: bold; color: var(--navy); margin-top: 8px; }
+  .lookup-spin { display: none; width: 14px; height: 14px; margin-left: 6px; vertical-align: -2px;
+    border: 2px solid #cfd8e3; border-top-color: var(--navy); border-radius: 50%;
+    animation: lookupspin .7s linear infinite; }
+  .lookup-spin.on { display: inline-block; }
+  @keyframes lookupspin { to { transform: rotate(360deg); } }
 </style>
 </head>
 <body>
@@ -363,10 +368,12 @@ function apiCall_(fn, args, onOk, onErr) {
     .then(function (r) { onOk(r); })
     .catch(function () { onErr(); });
 }
-var BOARD_BUILD = '2026-12-09 11:09'; // ファイルを修正したらこの日時を更新する。設定タブに画面／サーバーのビルド日時を表示する。
+var BOARD_BUILD = '2026-12-09 16:18'; // ファイルを修正したらこの日時を更新する。設定タブに画面／サーバーのビルド日時を表示する。
 var KEY = '';
 var config = null;
 var board = null;
+var pendingBoard = null; // 初回表示の並行取得で、config より先に返ったボードデータの保留先
+var configRequested = false; // getConfig を取りに行ったかどうか（未ログイン時の委譲判定用）
 var curDate = '';
 var visibleVets = {};
 var visibleVetsDate = ''; // visibleVets が対象とする日付。日付が変わったらデフォルト表示に戻す
@@ -437,17 +444,23 @@ function tickClock() {
 function login() {
   if (!getKey()) { setMsg('スタッフキーを入れてください', 'err'); return; }
   $('loginBtn').disabled = true;
+  configRequested = true;
+  // 初回表示は getConfig を待たず、ボード・設定・メニューを並行して取りに行く
+  // （従来は config → board の直列で、往復1回分余計に待っていた）。
+  // ボードの描画には config（獣医師名）が必要なので、getBoard が先に返ったら
+  // pendingBoard に保留し、config 到着時に描画する。
   run('getConfig', { key: KEY }, function (r) {
     $('loginBtn').disabled = false;
     config = r;
     fillVetSelects();
-    loadBoard();
-    loadSettings();
-    loadMenus();
+    if (pendingBoard) { board = pendingBoard; pendingBoard = null; renderBoard(); }
   }, function (r) {
     $('loginBtn').disabled = false;
     setMsg(r.error || '認証エラー', 'err');
   });
+  loadBoard();
+  loadSettings();
+  loadMenus();
 }
 function vetName(id) {
   if (id === 'OTHER') return 'その他';
@@ -536,12 +549,14 @@ function pickDate(ds) {
 
 function loadBoard() {
   if (!getKey()) { setMsg('スタッフキーを入れてください', 'err'); return; }
-  if (!config) { login(); return; }
   run('getBoard', { key: KEY, date: curDate, includeCancelled: $('showCancelled').checked }, function (r) {
-    board = r;
     var b = $('buildInfo');
     if (b) b.textContent = '画面：' + BOARD_BUILD + ' ／ サーバー：' + (r.server_build || '—');
-    renderBoard();
+    if (config) { board = r; renderBoard(); }
+    else {
+      pendingBoard = r; // 初回表示の並行取得中：config が届いたら login 側で描画する
+      if (!configRequested) login(); // 未ログインで再読み込み等が押された場合は従来どおり login へ
+    }
   });
   loadDayMemo(); // 日別メモはボード取得と並行して取る（直列に待たない）
 }
@@ -827,6 +842,42 @@ function menuOptions(sel) {
   });
   return h;
 }
+// 編集画面専用：保存値が選択肢に無い場合（改名・削除されたメニュー、
+// 範囲外の所要時間）でも、その値を選択肢に足して選択済みにし、
+// 開いただけで内容が変わってしまわないようにする。
+function menuOptionsWithCurrent(sel) {
+  var h = menuOptions(sel);
+  if (sel && Object.keys((config && config.staff_menus) || {}).indexOf(sel) < 0) {
+    h += '<option value="' + esc(sel) + '" selected>' + esc(sel) + '</option>';
+  }
+  return h;
+}
+function durOptionsWithCurrent(selMin) {
+  var h = durOptions(selMin);
+  if (!(selMin >= 15 && selMin <= 180 && selMin % 15 === 0)) {
+    h += '<option value="' + selMin + '" selected>' + selMin + '分</option>';
+  }
+  return h;
+}
+// '9:15' のような表記（サーバーは時をゼロ埋めしない）も分に直す。
+function parseTimeStr(s) {
+  var m = String(s || '').match(/(\d{1,2}):(\d{1,2})/);
+  return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+}
+// 編集画面の開始時刻セレクト：ボードの全枠（8:00〜24:00、15分刻み）を
+// 並べ、現在の開始時刻を必ず含めて選択済みにする。input[type=time] は
+// '9:15' 形式の値を受け付けず空欄になり、タップすると現在時刻の
+// ピッカーが開いてしまうため、セレクトで確実に初期表示する。
+function startOptions(curStr) {
+  var cur = parseTimeStr(curStr);
+  var vals = [];
+  for (var m = DAY_START; m < DAY_END; m += 15) vals.push(m);
+  if (cur !== null && vals.indexOf(cur) < 0) { vals.push(cur); vals.sort(function (a, b) { return a - b; }); }
+  return vals.map(function (m) {
+    var v = fmtMin(m);
+    return '<option value="' + v + '"' + (m === cur ? ' selected' : '') + '>' + v + '</option>';
+  }).join('');
+}
 function onMenuPick() {
   var m = $('f_menu').value;
   var menus = (config && config.staff_menus) || {};
@@ -839,6 +890,17 @@ function onMenuPick() {
 var createPetOptions = [];
 var createPetId = '';
 var createPetCardNo = '';
+// 照会の世代番号。新しい照会が始まるたびに増やし、古い照会の結果や
+// スピナーの消去が新しい照会に混ざらないようにする。
+var cardLookupSeq = 0;
+function setCardLookupSpin(on) {
+  var s = $('cardLookupSpin');
+  if (s) s.classList.toggle('on', !!on);
+}
+function endCardLookup_(seq) {
+  // 自分が最後に始めた照会のときだけスピナーを消す（後発の照会が回っていたら消さない）
+  if (seq === cardLookupSeq) setCardLookupSpin(false);
+}
 function setPetOptions(pets) {
   createPetOptions = pets || [];
   var dl = $('f_pet_list');
@@ -855,17 +917,26 @@ function onPetNameInput() {
 }
 // 診察券番号欄からフォーカスが外れたら飼い主・ペットを照会する。
 // 飼い主名は、スタッフが既に入力している場合は上書きしない（消さない）。
-// 照会中は欄の近くに「照会中…」を出し、成功・失敗のどちらでも必ず消す
-// （結果のフィードバック文に置き換わる）。照会後に番号を書き換えていたら
-// 古い照会結果は表示しない。
+// 照会中は飼い主名欄のそばにスピナーを出し、成功・未登録・エラーの
+// どれでも必ず消す（結果は下のフィードバック文に出る）。照会後に番号を
+// 書き換えていたら古い照会結果は表示しない。
 function lookupOwnerByCard() {
   var card = $('f_card').value.trim();
   var msgEl = $('cardLookupMsg');
   createPetId = '';
   createPetCardNo = '';
-  if (!card) { if (msgEl) msgEl.textContent = ''; setPetOptions([]); return; }
-  if (msgEl) msgEl.textContent = '照会中…';
+  if (!card) {
+    cardLookupSeq++; // 実行中の照会があれば結果を無効化する
+    setCardLookupSpin(false);
+    if (msgEl) msgEl.textContent = '';
+    setPetOptions([]);
+    return;
+  }
+  var seq = ++cardLookupSeq;
+  if (msgEl) msgEl.textContent = '';
+  setCardLookupSpin(true);
   run('getOwnerInfoForStaff', { key: KEY, card_no: card }, function (r) {
+    endCardLookup_(seq);
     var fc = $('f_card'); if (!fc || fc.value.trim() !== card) return; // 照会後に番号が書き換わっていたら（モーダルを閉じていたら）破棄
     if (!r.found) {
       if (msgEl) msgEl.textContent = 'カルテ番号「' + card + '」の飼い主は見つかりませんでした。';
@@ -878,6 +949,7 @@ function lookupOwnerByCard() {
       (r.pets || []).length + ' 件（ペット名欄で選択できます）';
     setPetOptions(r.pets || []);
   }, function (r) {
+    endCardLookup_(seq);
     var fc = $('f_card'); if (!fc || fc.value.trim() !== card) return; // 照会後に番号が書き換わっていたら（モーダルを閉じていたら）破棄
     if (msgEl) msgEl.textContent = (r && r.error) || '飼い主情報を取得できませんでした';
   });
@@ -886,6 +958,7 @@ function openCreate(vetId, date, time) {
   createPetOptions = [];
   createPetId = '';
   createPetCardNo = '';
+  cardLookupSeq++; // 前のモーダルで実行中の照会が残っていたら結果を無効化する
   var html = '<h2>新規予約 / ブロック</h2>' +
     '<div class="f-grid">' +
     '<div><label class="f">種別</label><select id="f_kind"><option>通常予約</option><option>ブロック</option></select></div>' +
@@ -895,7 +968,7 @@ function openCreate(vetId, date, time) {
     '<div><label class="f">メニュー</label><select id="f_menu" onchange="onMenuPick()">' + menuOptions('一般診療') + '</select></div>' +
     '<div><label class="f">初診/再診</label><select id="f_visit"><option value="">—</option><option>初診</option><option>再診</option></select></div>' +
     '<div><label class="f">カルテ番号</label><input type="text" id="f_card" placeholder="空欄可" onblur="lookupOwnerByCard()"></div>' +
-    '<div><label class="f">飼い主名（番号不明時）</label><input type="text" id="f_owner"></div>' +
+    '<div><label class="f">飼い主名（番号不明時）</label><input type="text" id="f_owner"><span class="lookup-spin" id="cardLookupSpin"></span></div>' +
     '<div><label class="f">ペット名</label><input type="text" id="f_pet" list="f_pet_list" oninput="onPetNameInput()"><datalist id="f_pet_list"></datalist></div>' +
     '<div><label class="f">動物種（仮登録時）</label><input type="text" id="f_species" placeholder="例：猫"></div>' +
     '</div>' +
@@ -1098,9 +1171,9 @@ function openEdit(id) {
     '<div class="f-grid">' +
     '<div><label class="f">種別</label><select id="e_kind"><option' + (r.kind === '通常予約' ? ' selected' : '') + '>通常予約</option><option' + (r.kind === 'ブロック' ? ' selected' : '') + '>ブロック</option></select></div>' +
     '<div><label class="f">日付</label><input type="date" id="e_date" value="' + esc(r.date) + '"></div>' +
-    '<div><label class="f">開始</label><input type="time" id="e_start" value="' + esc(r.start_time) + '" step="900"></div>' +
-    '<div><label class="f">所要時間</label><select id="e_dur">' + durOptions((Number(r.units) || 1) * 15) + '</select></div>' +
-    '<div><label class="f">メニュー</label><select id="e_menu">' + menuOptions(r.menu || '') + '</select></div>' +
+    '<div><label class="f">開始</label><select id="e_start">' + startOptions(r.start_time) + '</select></div>' +
+    '<div><label class="f">所要時間</label><select id="e_dur">' + durOptionsWithCurrent((Number(r.units) || 1) * 15) + '</select></div>' +
+    '<div><label class="f">メニュー</label><select id="e_menu">' + menuOptionsWithCurrent(r.menu || '') + '</select></div>' +
     '<div><label class="f">初診/再診</label><select id="e_visit"><option value=""' + (!r.visit_type ? ' selected' : '') + '>—</option><option' + (r.visit_type === '初診' ? ' selected' : '') + '>初診</option><option' + (r.visit_type === '再診' ? ' selected' : '') + '>再診</option></select></div>' +
     '<div><label class="f">飼い主名</label><input type="text" id="e_owner" value="' + esc(r.owner_name || '') + '"></div>' +
     '<div><label class="f">ペット名</label><input type="text" id="e_pet" value="' + esc(r.pet_name || '') + '"></div>' +
