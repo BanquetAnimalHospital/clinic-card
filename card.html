@@ -20,6 +20,8 @@
   button { margin-top:16px; width:100%; font-size:1.05rem; padding:12px; border:0; border-radius:10px;
            background:var(--main); color:#fff; font-weight:600; }
   button.sub { background:transparent; color:var(--main); text-decoration:underline; font-weight:400; margin-top:8px; font-size:.9rem; }
+  a.bookbtn { display:block; margin-top:20px; width:100%; font-size:1.05rem; padding:12px; border-radius:10px;
+              background:var(--main); color:#fff; font-weight:600; text-decoration:none; }
   .note { margin:16px 0 0; font-size:.85rem; line-height:1.6; }
   #qr { display:flex; justify-content:center; }
   #qr img, #qr canvas { max-width:100%; height:auto; }
@@ -44,6 +46,7 @@
   <section id="show" hidden>
     <p>受付のタブレットにQRをかざしてください</p>
     <div id="qr"></div>
+    <a class="bookbtn" href="owner.html">診察の予約はこちら</a>
     <button class="sub" id="reset">別の診察券を表示する</button>
   </section>
 
