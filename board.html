@@ -368,7 +368,7 @@ function apiCall_(fn, args, onOk, onErr) {
     .then(function (r) { onOk(r); })
     .catch(function () { onErr(); });
 }
-var BOARD_BUILD = '2026-12-09 17:27'; // ファイルを修正したらこの日時を更新する。設定タブに画面／サーバーのビルド日時を表示する。
+var BOARD_BUILD = '2026-12-09 17:43'; // ファイルを修正したらこの日時を更新する。設定タブに画面／サーバーのビルド日時を表示する。
 var KEY = '';
 var config = null;
 var board = null;
@@ -382,6 +382,14 @@ var boardInFlight = {}; // 取得中のキャッシュキー（重複取得の�
 var boardWaiters = {};  // 取得中キー -> 完了時に呼ぶコールバック列
 var boardDataGen = 0;   // ローカル変更の世代。取得開始後に変更が入ったら、その応答は古いので捨てる
 var prefetchTimer = null;
+// まとめ先読み（getBoardRange）との競合判定用：日付ごとの最終ローカル変更の通し番号。
+// まとめ取得の開始後に変更が入った日は、古いまとめ結果で上書きしない。
+var boardTouchSeq = 0;     // ローカル変更の通し番号カウンタ
+var boardTouchedAt = {};   // date -> その日が最後にローカル変更されたときの通し番号
+var boardTouchedAllAt = 0; // 全日に効く変更（シフト保存など）の通し番号
+var rangePrefetchStarted = false; // まとめ先読みは初回表示後に1回だけ走らせる
+var rangePrefetchTimer = null;
+var BOARD_CACHE_MAX = 50;  // キャッシュ保持の上限（エントリ数）。今日から遠い日から破棄する
 var curDate = '';
 var visibleVets = {};
 var visibleVetsDate = ''; // visibleVets が対象とする日付。日付が変わったらデフォルト表示に戻す
@@ -463,7 +471,7 @@ function login() {
     $('loginBtn').disabled = false;
     config = r;
     fillVetSelects();
-    if (pendingBoard) { board = pendingBoard; pendingBoard = null; renderBoard(); schedulePrefetch(); }
+    if (pendingBoard) { board = pendingBoard; pendingBoard = null; renderBoard(); schedulePrefetch(); scheduleRangePrefetch(); }
   }, function (r) {
     $('loginBtn').disabled = false;
     setMsg(r.error || '認証エラー', 'err');
@@ -566,18 +574,42 @@ function boardCacheKey(date) {
 }
 // キャッシュ破棄：date を渡すとその日だけ、渡さなければ全日分。
 // シフト変更のように全日に影響する操作では全破棄、日別メモ保存ではその日だけ破棄する。
+function touchBoardDate(date) {
+  boardTouchSeq++;
+  if (date) boardTouchedAt[date] = boardTouchSeq;
+  else boardTouchedAllAt = boardTouchSeq;
+}
+function boardTouchedSeq(date) {
+  return Math.max(boardTouchedAt[date] || 0, boardTouchedAllAt);
+}
 function invalidateBoardCache(date) {
   boardDataGen++;
+  touchBoardDate(date); // まとめ先読みの結果で巻き戻らないよう、変更のあった日を記録する
   if (!date) { boardCache = {}; return; }
   Object.keys(boardCache).forEach(function (k) {
     if (k.indexOf(date + '|') === 0) delete boardCache[k];
+  });
+}
+// キャッシュ保持の上限を超えたら、今日から遠い日（かつ表示中でない日）から破棄する。
+function pruneBoardCache() {
+  var keys = Object.keys(boardCache);
+  if (keys.length <= BOARD_CACHE_MAX) return;
+  var today = todayStr();
+  function dist(k) {
+    return Math.abs(Math.round((parseD(k.split('|')[0]) - parseD(today)) / 86400000));
+  }
+  keys.sort(function (a, b) { return dist(b) - dist(a); });
+  keys.forEach(function (k) {
+    if (Object.keys(boardCache).length <= BOARD_CACHE_MAX) return;
+    if (k.indexOf(curDate + '|') === 0) return; // 表示中の日は破棄しない
+    delete boardCache[k];
   });
 }
 // 取得したボードデータを画面へ出す共通経路（キャッシュ即描画でも取得完了でも同じ）。
 function showBoardData(r) {
   var b = $('buildInfo');
   if (b) b.textContent = '画面：' + BOARD_BUILD + ' ／ サーバー：' + (r.server_build || '—');
-  if (config) { board = r; renderBoard(); schedulePrefetch(); }
+  if (config) { board = r; renderBoard(); schedulePrefetch(); scheduleRangePrefetch(); }
   else {
     pendingBoard = r; // 初回表示の並行取得中：config が届いたら login 側で描画する
     if (!configRequested) login(); // 未ログインで再読み込み等が押された場合は従来どおり login へ
@@ -604,6 +636,7 @@ function fetchBoard(date, quiet, onOk) {
       return;
     }
     boardCache[key] = { data: r, includeCancelled: flag };
+    pruneBoardCache();
     ws.forEach(function (w) { if (w) w(r); });
     if (onOk) onOk(r);
     if (date === curDate && flag === $('showCancelled').checked) showBoardData(r);
@@ -649,6 +682,32 @@ function prefetchNeighbors() {
     if (boardCache[key] || boardInFlight[key]) return;
     fetchBoard(ds, true, null); // 失敗しても何もしない
   });
+}
+// 初回表示が終わった後に1回だけ、「今日の7日前〜31日後」をまとめて先読みする。
+// 日ごとに取りに行くと GAS への往復が数十回になるため、サーバーの
+// getBoardRange で1往復にまとめる。取得は裏側（quiet）で行い、失敗しても
+// 通常の日付移動には影響しない。
+function scheduleRangePrefetch() {
+  if (rangePrefetchStarted) return;
+  rangePrefetchStarted = true;
+  rangePrefetchTimer = setTimeout(prefetchBoardRange, 2000);
+}
+function prefetchBoardRange() {
+  if (!KEY || !config) return;
+  var base = parseD(todayStr());
+  var fromD = new Date(base.getTime()); fromD.setDate(fromD.getDate() - 7);
+  var toD = new Date(base.getTime()); toD.setDate(toD.getDate() + 31);
+  var startSeq = boardTouchSeq; // 取得開始時点の変更通し番号。これより後に変わった日は上書きしない
+  run('getBoardRange', { key: KEY, from: fmtD(fromD), to: fmtD(toD) }, function (r) {
+    if (!r || !r.boards) return;
+    Object.keys(r.boards).forEach(function (ds) {
+      var key = ds + '|0'; // 先読みはキャンセル非表示（既定）の形だけを対象にする
+      if (boardCache[key] || boardInFlight[key]) return; // 既にある／取得中の日は触らない
+      if (boardTouchedSeq(ds) > startSeq) return; // 取得中に変わった日は古い結果で上書きしない
+      boardCache[key] = { data: r.boards[ds], includeCancelled: false };
+    });
+    pruneBoardCache();
+  }, null, true); // quiet：読み込み表示もエラー表示もしない
 }
 function renderMemo(memo) {
   var w = $('dayMemo');
@@ -903,6 +962,7 @@ function applyResToData(data, f, includeCancelled) {
   else (data.reservations = data.reservations || []).push(f);
 }
 function applyReservation(f) {
+  if (f && f.date) touchBoardDate(f.date); // まとめ先読みの巻き戻り防止に、対象日を記録する
   if (!board || !f || !f.reservation_id) return false;
   boardDataGen++; // 取得中の古い応答が後から届いても巻き戻らないようにする
   // 表示中のボードに載っているかは、消去より前に判定する
@@ -913,6 +973,7 @@ function applyReservation(f) {
   Object.keys(boardCache).forEach(function (k) {
     var ent = boardCache[k];
     if (!ent || !ent.data) return;
+    touchBoardDate(ent.data.date); // 日付を移す編集では元の日も変わるため、触れた日は全部記録する
     purgeResFromData(ent.data, f.reservation_id);
     if (ent.data.date === f.date) applyResToData(ent.data, f, ent.includeCancelled);
   });
