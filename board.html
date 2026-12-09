@@ -368,7 +368,7 @@ function apiCall_(fn, args, onOk, onErr) {
     .then(function (r) { onOk(r); })
     .catch(function () { onErr(); });
 }
-var BOARD_BUILD = '2026-12-09 18:05'; // ファイルを修正したらこの日時を更新する。設定タブに画面／サーバーのビルド日時を表示する。
+var BOARD_BUILD = '2026-12-09 19:05'; // ファイルを修正したらこの日時を更新する。設定タブに画面／サーバーのビルド日時を表示する。
 var KEY = '';
 var config = null;
 var board = null;
@@ -701,10 +701,16 @@ function prefetchNeighbors() {
     fetchBoard(ds, true, null); // 失敗しても何もしない
   });
 }
-// 初回表示が終わった後に1回だけ、「今日の7日前〜31日後」をまとめて先読みする。
+// 初回表示が終わった後に、「今日の7日前〜31日後」をまとめて先読みする。
 // 日ごとに取りに行くと GAS への往復が数十回になるため、サーバーの
-// getBoardRange で1往復にまとめる。取得は裏側（quiet）で行い、失敗しても
+// getBoardRange で往復をまとめる。取得は裏側（quiet）で行い、失敗しても
 // 通常の日付移動には影響しない。
+// 範囲は近い順に3つに分けて順に取得する。近い日ほど開かれる頻度が高く、
+// かつ1回分のサーバー実行が短くなるため、その実行が単日 getBoard を
+// 圧迫する時間も短くなる。ユーザーの日付ジャンプはこの先読みとは独立に
+// 即時発行され、先読みの完了を待つことはない。
+var RANGE_CHUNKS = [[-7, 7], [8, 21], [22, 31]]; // 今日からのオフセット [開始, 終了]
+var rangeChunkIdx = 0;
 function scheduleRangePrefetch() {
   if (rangePrefetchStarted) return;
   rangePrefetchStarted = true;
@@ -714,20 +720,32 @@ function scheduleRangePrefetch() {
 }
 function prefetchBoardRange() {
   if (!KEY || !config) return;
+  if (rangeChunkIdx >= RANGE_CHUNKS.length) return;
+  var off = RANGE_CHUNKS[rangeChunkIdx];
   var base = parseD(todayStr());
-  var fromD = new Date(base.getTime()); fromD.setDate(fromD.getDate() - 7);
-  var toD = new Date(base.getTime()); toD.setDate(toD.getDate() + 31);
+  var fromD = new Date(base.getTime()); fromD.setDate(fromD.getDate() + off[0]);
+  var toD = new Date(base.getTime()); toD.setDate(toD.getDate() + off[1]);
   var startSeq = boardTouchSeq; // 取得開始時点の変更通し番号。これより後に変わった日は上書きしない
   run('getBoardRange', { key: KEY, from: fmtD(fromD), to: fmtD(toD) }, function (r) {
-    if (!r || !r.boards) return;
-    Object.keys(r.boards).forEach(function (ds) {
-      var key = ds + '|0'; // 先読みはキャンセル非表示（既定）の形だけを対象にする
-      if (boardCache[key] || boardInFlight[key]) return; // 既にある／取得中の日は触らない
-      if (boardTouchedSeq(ds) > startSeq) return; // 取得中に変わった日は古い結果で上書きしない
-      boardCache[key] = { data: r.boards[ds], includeCancelled: false };
-    });
-    pruneBoardCache();
-  }, null, true); // quiet：読み込み表示もエラー表示もしない
+    if (r && r.boards) {
+      Object.keys(r.boards).forEach(function (ds) {
+        var key = ds + '|0'; // 先読みはキャンセル非表示（既定）の形だけを対象にする
+        if (boardCache[key] || boardInFlight[key]) return; // 既にある／取得中の日は触らない
+        if (boardTouchedSeq(ds) > startSeq) return; // 取得中に変わった日は古い結果で上書きしない
+        boardCache[key] = { data: r.boards[ds], includeCancelled: false };
+      });
+      pruneBoardCache();
+    }
+    nextRangeChunk();
+  }, function () {
+    nextRangeChunk(); // 失敗した区間は飛ばして次へ（残りの日は通常の単日取得で開ける）
+  }, true); // quiet：読み込み表示もエラー表示もしない
+}
+function nextRangeChunk() {
+  rangeChunkIdx++;
+  if (rangeChunkIdx < RANGE_CHUNKS.length) {
+    rangePrefetchTimer = setTimeout(prefetchBoardRange, 800);
+  }
 }
 /* ---------- 自動更新（15秒ごと） ---------- */
 // 表示中の日を15秒（±3秒のランダムなずれ付き）ごとに裏で取り直し、他の端末で
