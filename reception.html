@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>受付モニター | ヴァンケット動物病院</title>
+<style>
+  :root { --navy: #00264D; --line: #d5dce4; --muted: #66727e; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", Meiryo, sans-serif; background: #f4f6f8; color: #1c2733; }
+  header { background: var(--navy); color: #fff; padding: 12px 16px; display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }
+  header h1 { font-size: 19px; margin: 0; font-weight: 600; }
+  header .date { font-size: 15px; }
+  header .count { font-size: 14px; opacity: .85; }
+  header .spacer { flex: 1; }
+  header .updated { font-size: 12px; opacity: .75; }
+  header button { background: transparent; color: #fff; border: 1px solid rgba(255,255,255,.55); border-radius: 6px; padding: 5px 12px; font-size: 13px; cursor: pointer; }
+  main { max-width: 880px; margin: 0 auto; padding: 14px 12px 30px; }
+  table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid var(--line); }
+  th, td { padding: 11px 12px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; }
+  th { background: #eef2f6; font-size: 13px; color: var(--muted); font-weight: 600; }
+  td.time { font-size: 17px; font-variant-numeric: tabular-nums; white-space: nowrap; width: 86px; }
+  td.owner { font-size: 17px; }
+  td.card { width: 190px; }
+  td.card button { font: inherit; font-size: 16px; font-variant-numeric: tabular-nums; background: #eef2f6; border: 1px solid var(--line); border-radius: 6px; padding: 5px 12px; cursor: pointer; color: var(--navy); }
+  td.card button:active { background: #dde5ec; }
+  td.card .done { font-size: 12px; color: #2e7d4f; margin-left: 8px; }
+  td.label { width: 76px; font-size: 13px; color: #b03a2e; white-space: nowrap; }
+  .empty { background: #fff; border: 1px solid var(--line); padding: 34px 16px; text-align: center; color: var(--muted); font-size: 15px; }
+  .note { font-size: 12px; color: var(--muted); margin-top: 10px; }
+  #gate { max-width: 420px; margin: 60px auto; background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 22px; }
+  #gate h2 { font-size: 16px; margin: 0 0 12px; }
+  #gate input { width: 100%; font-size: 16px; padding: 9px 10px; border: 1px solid var(--line); border-radius: 6px; margin-bottom: 12px; }
+  #gate button { width: 100%; background: var(--navy); color: #fff; border: 0; border-radius: 6px; padding: 10px; font-size: 15px; cursor: pointer; }
+  #gate .err { color: #b03a2e; font-size: 13px; min-height: 18px; margin-top: 8px; }
+  .build { text-align: center; font-size: 11px; color: #98a2ab; margin-top: 14px; }
+</style>
+</head>
+<body>
+
+<div id="gate" style="display:none">
+  <h2>受付モニター</h2>
+  <input id="keyInput" type="password" placeholder="スタッフキー（または受付キー）" autocomplete="off">
+  <button id="keyBtn">開く</button>
+  <div class="err" id="gateErr"></div>
+</div>
+
+<div id="app" style="display:none">
+  <header>
+    <h1>受付モニター</h1>
+    <span class="date" id="dateLabel"></span>
+    <span class="count" id="countLabel"></span>
+    <span class="spacer"></span>
+    <span class="updated" id="updatedLabel"></span>
+    <button id="refreshBtn">更新</button>
+  </header>
+  <main>
+    <div id="listArea"></div>
+    <p class="note">カルテ番号のボタンを押すとコピーできます。15秒ごとに自動で更新されます。</p>
+    <p class="build">ビルド 2026-12-10 01:52</p>
+  </main>
+</div>
+
+<script>
+// ===== 接続先・通信層（board.html と同じ方式） =====
+const API_URL = 'https://script.google.com/macros/s/AKfycbx2BbU6f5qQCLXcj7gXSwt_XcY5hw_oPr5JTBAwDdplX7qettCbJy0TXiCL4MBu_caqdg/exec';
+function apiCall(action, args) {
+  var body = { action: action };
+  for (var k in args) body[k] = args[k];
+  return fetch(API_URL, { method: 'POST', body: JSON.stringify(body) }).then(function (res) { return res.json(); });
+}
+
+var KEY = '';
+var lastJson = '';
+var timer = null;
+
+function $(id) { return document.getElementById(id); }
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  });
+}
+
+function showGate(msg) {
+  $('app').style.display = 'none';
+  $('gate').style.display = 'block';
+  if (msg) $('gateErr').textContent = msg;
+  if (timer) { clearInterval(timer); timer = null; }
+}
+
+function start() {
+  $('gate').style.display = 'none';
+  $('app').style.display = 'block';
+  refresh();
+  if (timer) clearInterval(timer);
+  timer = setInterval(function () { if (!document.hidden) refresh(); }, 15000);
+}
+
+function refresh() {
+  apiCall('getReception', { key: KEY }).then(function (r) {
+    if (!r || !r.ok) { showGate('キーが違うか、サーバーに接続できませんでした'); return; }
+    var json = JSON.stringify(r.rows);
+    $('dateLabel').textContent = r.date.replace(/-/g, '/') + '（' + r.weekday + '）';
+    $('countLabel').textContent = '本日の受付 ' + r.rows.length + ' 件';
+    var now = new Date();
+    $('updatedLabel').textContent = '最終更新 ' + now.getHours() + ':' + ('0' + now.getMinutes()).slice(-2) + ':' + ('0' + now.getSeconds()).slice(-2);
+    if (json === lastJson) return; // 変化なしなら描画しない
+    lastJson = json;
+    render(r.rows);
+  }).catch(function () { /* 一時的な通信失敗は次回ポーリングで回復する */ });
+}
+
+function render(rows) {
+  var area = $('listArea');
+  if (!rows.length) {
+    area.innerHTML = '<div class="empty">本日の受付はまだありません</div>';
+    return;
+  }
+  var html = '<table><thead><tr><th>受付時間</th><th>飼い主名</th><th>カルテ番号</th><th>区分</th></tr></thead><tbody>';
+  rows.forEach(function (row, i) {
+    html += '<tr>' +
+      '<td class="time">' + esc(row.time) + '</td>' +
+      '<td class="owner">' + esc(row.owner_name) + ' さま</td>' +
+      '<td class="card"><button type="button" data-card="' + esc(row.card_no) + '" data-idx="' + i + '">' + esc(row.card_no) + '</button><span class="done" id="done' + i + '"></span></td>' +
+      '<td class="label">' + esc(row.label) + '</td>' +
+      '</tr>';
+  });
+  html += '</tbody></table>';
+  area.innerHTML = html;
+  var btns = area.querySelectorAll('button[data-card]');
+  for (var i = 0; i < btns.length; i++) {
+    btns[i].addEventListener('click', function () {
+      var card = this.getAttribute('data-card');
+      var done = $('done' + this.getAttribute('data-idx'));
+      var show = function () {
+        if (done) { done.textContent = 'コピーしました'; setTimeout(function () { done.textContent = ''; }, 1600); }
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(card).then(show).catch(function () { fallbackCopy(card); show(); });
+      } else { fallbackCopy(card); show(); }
+    });
+  }
+}
+
+function fallbackCopy(text) {
+  var ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed'; ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy'); } catch (e) {}
+  document.body.removeChild(ta);
+}
+
+$('keyBtn').addEventListener('click', function () {
+  var k = $('keyInput').value.trim();
+  if (!k) return;
+  KEY = k;
+  apiCall('getReception', { key: KEY }).then(function (r) {
+    if (r && r.ok) {
+      try { localStorage.setItem('receptionKey', KEY); } catch (e) {}
+      lastJson = '';
+      start();
+    } else {
+      showGate('キーが違います');
+    }
+  }).catch(function () { showGate('サーバーに接続できませんでした'); });
+});
+$('keyInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('keyBtn').click(); });
+$('refreshBtn').addEventListener('click', refresh);
+
+// 保存済みキー（受付モニター用。無ければボードのスタッフキーを流用）
+(function init() {
+  var saved = '';
+  try { saved = localStorage.getItem('receptionKey') || localStorage.getItem('staffKey') || ''; } catch (e) {}
+  if (saved) {
+    KEY = saved;
+    apiCall('getReception', { key: KEY }).then(function (r) {
+      if (r && r.ok) { lastJson = ''; start(); } else { showGate(''); }
+    }).catch(function () { showGate(''); });
+  } else {
+    showGate('');
+  }
+})();
+</script>
+</body>
+</html>
